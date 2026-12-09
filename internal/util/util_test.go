@@ -203,3 +203,84 @@ func TestRequestHeaderContext(t *testing.T) {
 		t.Errorf("got Authorization %q after mutating returned copy, want %q", gotAgain.Get("Authorization"), "Bearer secret-token")
 	}
 }
+
+// TestUnmarshalJSONPreservesLargeIntegers is the regression for JSON integers
+// being rounded. A float64 carries 53 bits of mantissa, so any integer above
+// 2^53 decoded into float64 comes back changed; int64 keys, snowflake IDs and
+// nanosecond timestamps are all in that range.
+func TestUnmarshalJSONPreservesLargeIntegers(t *testing.T) {
+	tcs := []struct {
+		name string
+		in   string
+	}{
+		{name: "int64 id", in: `{"id":1234567890123456789}`},
+		{name: "max int64", in: `{"id":9223372036854775807}`},
+		{name: "min int64", in: `{"id":-9223372036854775808}`},
+		{name: "snowflake id in array", in: `{"ids":[1540841232519757824,1540841232519757825]}`},
+		{name: "nanosecond timestamp", in: `{"ts":1733875200123456789}`},
+		// Keys are in sorted order because json.Marshal emits map keys sorted.
+		{name: "mixed with float", in: `{"amount":0.1,"id":1234567890123456789}`},
+		{name: "nested", in: `{"page":{"rows":[{"id":9007199254740993}]}}`},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			var got any
+			if err := UnmarshalJSON([]byte(tc.in), &got); err != nil {
+				t.Fatalf("UnmarshalJSON returned an unexpected error: %v", err)
+			}
+			// Re-marshalling is what the MCP layer does with a tool result, so
+			// it is the round trip that matters to a caller.
+			out, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("json.Marshal returned an unexpected error: %v", err)
+			}
+			if string(out) != tc.in {
+				t.Errorf("round trip changed the value:\n  sent: %s\n   got: %s", tc.in, out)
+			}
+		})
+	}
+}
+
+// TestUnmarshalJSONRejectsTrailingData keeps the fallback behaviour callers
+// rely on: a body that merely starts with a JSON value is not a JSON document,
+// and must be reported as an error rather than silently truncated to its first
+// value. json.Unmarshal behaves this way, so callers that switch to this
+// helper keep their non-JSON fallback.
+func TestUnmarshalJSONRejectsTrailingData(t *testing.T) {
+	tcs := []struct {
+		name string
+		in   string
+	}{
+		{name: "two objects", in: `{"a":1}{"b":2}`},
+		{name: "ndjson", in: "{\"a\":1}\n{\"b\":2}\n"},
+		{name: "value then junk", in: `{"a":1} oops`},
+		{name: "number then text", in: `1 and more`},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			var got any
+			if err := UnmarshalJSON([]byte(tc.in), &got); err == nil {
+				t.Errorf("UnmarshalJSON(%q) returned no error, result: %v", tc.in, got)
+			}
+		})
+	}
+}
+
+// TestUnmarshalJSONErrorsAndValues checks the remaining cases behave as
+// json.Unmarshal does, so swapping one for the other changes nothing else.
+func TestUnmarshalJSONErrorsAndValues(t *testing.T) {
+	for _, in := range []string{``, `not json`, `{"a":`, `{"a":1,}`} {
+		var got any
+		if err := UnmarshalJSON([]byte(in), &got); err == nil {
+			t.Errorf("UnmarshalJSON(%q) returned no error, result: %v", in, got)
+		}
+	}
+	for _, in := range []string{`{"a":1}`, `[1,2,3]`, `"text"`, `true`, `null`, `0.1`, `{}`} {
+		var got any
+		if err := UnmarshalJSON([]byte(in), &got); err != nil {
+			t.Errorf("UnmarshalJSON(%q) returned an unexpected error: %v", in, err)
+		}
+	}
+}

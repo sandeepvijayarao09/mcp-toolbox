@@ -16,7 +16,6 @@ package http
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -240,7 +239,10 @@ func (s *Source) RunRequest(ctx context.Context, req *http.Request) (any, error)
 	}
 
 	var data any
-	if err = json.Unmarshal(body, &data); err != nil {
+	// Decode with UseNumber so an upstream integer wider than a float64's 53
+	// bits of mantissa, such as an int64 key or a snowflake ID, is not rounded
+	// on its way to the caller.
+	if err = util.UnmarshalJSON(body, &data); err != nil {
 		// if unable to unmarshal data, return result as string.
 		return string(body), nil
 	}

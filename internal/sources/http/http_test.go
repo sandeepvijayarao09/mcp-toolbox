@@ -17,6 +17,7 @@ package http
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net"
 	nethttp "net/http"
 	"net/http/httptest"
@@ -537,5 +538,106 @@ func TestRedirectLoopbackIntegration(t *testing.T) {
 	// The error should be a connection/dial error to 10.0.0.1, not a redirect blocked error!
 	if strings.Contains(err.Error(), "SSRF mitigation: redirect") {
 		t.Errorf("unexpected redirect block error: %v", err)
+	}
+}
+
+// TestRunRequestPreservesLargeIntegers is the end-to-end regression for #4722:
+// an upstream integer wider than a float64's mantissa must reach the caller
+// unchanged. The result is re-marshalled here because that is what the MCP
+// tools/call handler does with it before the agent sees it.
+func TestRunRequestPreservesLargeIntegers(t *testing.T) {
+	tcs := []struct {
+		name string
+		body string
+	}{
+		{name: "int64 id", body: `{"id":1234567890123456789}`},
+		{name: "max int64", body: `{"id":9223372036854775807}`},
+		{name: "ids in array", body: `{"ids":[1540841232519757824,1540841232519757825]}`},
+		{name: "id beside a float", body: `{"amount":0.1,"id":1234567890123456789}`},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			logger, err := log.NewLogger("standard", log.Debug, &bytes.Buffer{}, &bytes.Buffer{})
+			if err != nil {
+				t.Fatalf("failed to create logger: %v", err)
+			}
+			ctx := util.WithLogger(context.Background(), logger)
+
+			initialized, err := Config{
+				Name:                 "test-http",
+				Type:                 SourceType,
+				BaseURL:              server.URL,
+				Timeout:              "30s",
+				AllowPrivateNetworks: true,
+			}.Initialize(ctx, nil)
+			if err != nil {
+				t.Fatalf("failed to initialize source: %v", err)
+			}
+
+			req, err := nethttp.NewRequestWithContext(ctx, nethttp.MethodGet, server.URL, nil)
+			if err != nil {
+				t.Fatalf("failed to create request: %v", err)
+			}
+			res, err := initialized.(*Source).RunRequest(ctx, req)
+			if err != nil {
+				t.Fatalf("RunRequest returned an unexpected error: %v", err)
+			}
+
+			got, err := json.Marshal(res)
+			if err != nil {
+				t.Fatalf("failed to marshal result: %v", err)
+			}
+			if string(got) != tc.body {
+				t.Errorf("response value changed in transit:\n  upstream sent: %s\n  tool result  : %s", tc.body, got)
+			}
+		})
+	}
+}
+
+// TestRunRequestNonJSONBodyFallsBackToString guards the fallback: a body that
+// is not a single JSON document is returned verbatim as a string rather than
+// truncated to whatever JSON value it happens to start with.
+func TestRunRequestNonJSONBodyFallsBackToString(t *testing.T) {
+	for _, body := range []string{"plain text", `{"a":1}{"b":2}`, "{\"a\":1}\n{\"b\":2}\n"} {
+		server := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+			_, _ = w.Write([]byte(body))
+		}))
+
+		logger, err := log.NewLogger("standard", log.Debug, &bytes.Buffer{}, &bytes.Buffer{})
+		if err != nil {
+			t.Fatalf("failed to create logger: %v", err)
+		}
+		ctx := util.WithLogger(context.Background(), logger)
+
+		initialized, err := Config{
+			Name:                 "test-http",
+			Type:                 SourceType,
+			BaseURL:              server.URL,
+			Timeout:              "30s",
+			AllowPrivateNetworks: true,
+		}.Initialize(ctx, nil)
+		if err != nil {
+			t.Fatalf("failed to initialize source: %v", err)
+		}
+
+		req, err := nethttp.NewRequestWithContext(ctx, nethttp.MethodGet, server.URL, nil)
+		if err != nil {
+			t.Fatalf("failed to create request: %v", err)
+		}
+		res, err := initialized.(*Source).RunRequest(ctx, req)
+		server.Close()
+		if err != nil {
+			t.Fatalf("RunRequest returned an unexpected error: %v", err)
+		}
+		if res != body {
+			t.Errorf("RunRequest(%q) = %v, want the body verbatim", body, res)
+		}
 	}
 }

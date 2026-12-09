@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -40,6 +41,23 @@ func DecodeJSON(r io.Reader, v interface{}) error {
 	// This prevents loss between floats/ints.
 	d.UseNumber()
 	return d.Decode(v)
+}
+
+// UnmarshalJSON decodes a single JSON value from data without converting
+// numbers to float64, so integers beyond 2^53 survive the round trip. Like
+// json.Unmarshal, and unlike a bare json.Decoder, it rejects anything after
+// that value, so a caller can still tell a JSON document from a body that
+// merely starts with one.
+func UnmarshalJSON(data []byte, v any) error {
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.UseNumber()
+	if err := d.Decode(v); err != nil {
+		return err
+	}
+	if err := d.Decode(new(any)); err != io.EOF {
+		return errors.New("unexpected data after JSON value")
+	}
+	return nil
 }
 
 // ConvertNumbers traverses an interface and converts all json.Number
